@@ -13,75 +13,43 @@ if ! mountpoint -q /mnt || ! mountpoint -q /mnt/boot; then
     exit 1
 fi
 
-echo -e "${CYAN}=== 1. 测试国内三大 Arch 镜像站连接与下载速度 ===${NC}"
+echo -e "${CYAN}=== 1. 使用 reflector 测试中国大陆镜像站速度并筛选前 3 个 ===${NC}"
 
-declare -A MIRROR_NAMES=(
-    ["tuna"]="清华大学 (TUNA)"
-    ["ustc"]="中国科学技术大学 (USTC)"
-    ["sjtu"]="上海交通大学 (SJTUG)"
-)
+# 先停止 Live 系统后台可能正在自动运行的 reflector.service，防止文件锁冲突
+systemctl stop reflector.service 2>/dev/null || true
 
-declare -A MIRROR_URLS=(
-    ["tuna"]="https://tsinghua.edu.cn"
-    ["ustc"]="https://ustc.edu.cn"
-    ["sjtu"]="https://sjtu.edu.cn"
-)
+TMP_MIRROR=$(mktemp)
+trap 'rm -f "$TMP_MIRROR"' EXIT
 
-# 用于测速的具体文件地址 (core.db 约 130KB~150KB，能准确反映真实下载带宽)
-declare -A TEST_URLS=(
-    ["tuna"]="https://tsinghua.edu.cn"
-    ["ustc"]="https://ustc.edu.cn"
-    ["sjtu"]="https://sjtu.edu.cn"
-)
+# 优先测试 HTTPS 协议，若失败则自动回退到 HTTP 协议
+if ! reflector --country China --protocol https --latest 8 --number 3 --sort rate --save "$TMP_MIRROR"; then
+    echo -e "${YELLOW}HTTPS 镜像获取失败，尝试使用 HTTP 协议测速...${NC}"
+    reflector --country China --protocol http --latest 8 --number 3 --sort rate --save "$TMP_MIRROR"
+fi
 
-RESULTS_FILE=$(mktemp)
-trap 'rm -f "$RESULTS_FILE"' EXIT
+# 提取测速最快的最多 3 条 Server 行
+mapfile -t SERVERS < <(grep -E '^Server\s*=' "$TMP_MIRROR" | head -n 3)
 
-for key in tuna ustc sjtu; do
-    name="${MIRROR_NAMES[$key]}"
-    t_url="${TEST_URLS[$key]}"
-    echo -ne "正在测试 ${name} ... "
-
-    # 超时设 8 秒，返回 HTTP状态码 和 平均下载字节速度
-    OUT=$(curl -sL -o /dev/null --connect-timeout 5 --max-time 8 -w "%{http_code} %{speed_download}" "$t_url" || echo "000 0")
-    HTTP_CODE=$(echo "$OUT" | awk '{print $1}')
-    SPEED_BPS=$(echo "$OUT" | awk '{print $2}')
-
-    if [[ "$HTTP_CODE" == "200" ]]; then
-        SPEED_KBS=$(awk -v bps="$SPEED_BPS" 'BEGIN { printf "%.1f", bps / 1024 }')
-        echo -e "${GREEN}连通成功 (${SPEED_KBS} KB/s)${NC}"
-        echo "${SPEED_BPS} ${key}" >> "$RESULTS_FILE"
-    else
-        echo -e "${RED}连接失败 (HTTP ${HTTP_CODE})${NC}"
-    fi
-done
-
-if [[ ! -s "$RESULTS_FILE" ]]; then
-    echo -e "${RED}错误：清华、中科大、上交三个镜像站均无法连接！请检查网络后重试。${NC}"
+if [[ ${#SERVERS[@]} -eq 0 ]]; then
+    echo -e "${RED}错误：reflector 未能获取到可用的中国镜像站！请检查网络连接。${NC}"
     exit 1
 fi
 
-echo -e "${CYAN}=== 2. 写入 /etc/pacman.d/mirrorlist ===${NC}"
-# 清空现有 mirrorlist
+echo -e "${CYAN}=== 2. 写入 /etc/pacman.d/mirrorlist (仅启用最快第 1 个，其余 2 个加 # 注释) ===${NC}"
 : > /etc/pacman.d/mirrorlist
 
-# 按速度从高到低排序，最快的一条不加 #，其余可连通的加 #
-INDEX=0
-while read -r SPEED_BPS KEY; do
-    URL="${MIRROR_URLS[$KEY]}"
-    NAME="${MIRROR_NAMES[$KEY]}"
-    SPEED_KBS=$(awk -v bps="$SPEED_BPS" 'BEGIN { printf "%.1f", bps / 1024 }')
-
-    if [[ "$INDEX" -eq 0 ]]; then
-        echo "## ${NAME} (${SPEED_KBS} KB/s - 最快已启用)" >> /etc/pacman.d/mirrorlist
-        echo "Server = ${URL}" >> /etc/pacman.d/mirrorlist
-        echo -e "${GREEN}已选定最快镜像: ${NAME} (${SPEED_KBS} KB/s)${NC}"
+for i in "${!SERVERS[@]}"; do
+    LINE="${SERVERS[$i]}"
+    if [[ "$i" -eq 0 ]]; then
+        echo "## 最快镜像 (已启用)" >> /etc/pacman.d/mirrorlist
+        echo "$LINE" >> /etc/pacman.d/mirrorlist
+        echo -e "${GREEN}已启用最快镜像: ${LINE}${NC}"
     else
-        echo "## ${NAME} (${SPEED_KBS} KB/s)" >> /etc/pacman.d/mirrorlist
-        echo "#Server = ${URL}" >> /etc/pacman.d/mirrorlist
+        echo "## 备用镜像 #$((i + 1))" >> /etc/pacman.d/mirrorlist
+        echo "#${LINE}" >> /etc/pacman.d/mirrorlist
+        echo -e "已写入备用镜像 (已注释): #${LINE}"
     fi
-    INDEX=$((INDEX + 1))
-done < <(sort -rn -k1,1 "$RESULTS_FILE")
+done
 
 echo -e "${CYAN}=== 3. 强制刷新软件包数据库 (pacman -Syy) ===${NC}"
 pacman -Syy
@@ -147,7 +115,7 @@ fi
 echo -e "即将安装以下软件包: ${GREEN}${PACKAGES[*]}${NC}"
 pacstrap -K /mnt "${PACKAGES[@]}"
 
-# 顺手将当前仓库复制到新系统 /mnt/root/ 下，方便下一步 arch-chroot 后直接运行 configure-basic.sh
+# 同步当前仓库到新系统 /mnt/root/ 下，方便下一步 arch-chroot 后直接运行 configure-basic.sh
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -d "$REPO_ROOT/.git" ]]; then
     echo -e "${CYAN}正在将仓库目录同步至 /mnt/root/$(basename "$REPO_ROOT") 以便 chroot 后使用...${NC}"
