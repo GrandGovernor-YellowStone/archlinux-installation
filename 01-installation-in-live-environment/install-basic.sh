@@ -123,6 +123,9 @@ if [[ -d "$REPO_ROOT/.git" ]]; then
     cp -r "$REPO_ROOT" /mnt/root/
 fi
 
+echo -e "${CYAN}=== 6. 生成 /mnt/etc/fstab ===${NC}"
+genfstab -U /mnt > /mnt/etc/fstab
+cat /mnt/etc/fstab
+
 echo -e "${GREEN}=== 基础系统与工具安装全部完成！===${NC}"
-echo -e "提示：尚未生成 fstab。下一步请先生成 fstab 或执行 ${YELLOW}arch-chroot /mnt${NC} 后运行 ${YELLOW}configure-basic.sh${NC}。"
 
