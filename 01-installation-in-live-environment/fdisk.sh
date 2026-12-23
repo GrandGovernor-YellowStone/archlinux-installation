@@ -202,7 +202,7 @@ echo -e "正在格式化 ${ROOT_PART} 为 ext4 (卷标: linux_root)..."
 mkfs.ext4 -F -L "linux_root" "$ROOT_PART"
 
 echo -e "${CYAN}=== 5. 挂载分区到 /mnt 与 /mnt/boot ===${NC}"
-mount "$ROOT_PART" /mnt
+mount -t ext4 "$ROOT_PART" /mnt
 mkdir -p /mnt/boot
 mount "$EFI_PART" /mnt/boot
 
